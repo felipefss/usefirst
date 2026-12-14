@@ -25,6 +25,7 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { BrandLogo } from './components/BrandLogo';
 import { CatalogueView } from './components/CatalogueView';
 import { FoodGroupsView } from './components/FoodGroupsView';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
@@ -468,10 +469,13 @@ export default function App() {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-center items-center p-6">
         <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-8 space-y-6">
-          <div className="flex items-start justify-between gap-4">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              useFirst
-            </h1>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <BrandLogo className="w-7 h-7 shrink-0" />
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+                useFirst
+              </h1>
+            </div>
             <LanguageSwitcher placement="down" />
           </div>
           <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
@@ -517,7 +521,8 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-60 lg:flex-col lg:fixed lg:inset-y-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800">
-        <div className="h-14 px-5 flex items-center border-b border-slate-200 dark:border-slate-800">
+        <div className="h-14 px-5 flex items-center gap-2.5 border-b border-slate-200 dark:border-slate-800">
+          <BrandLogo className="w-6 h-6 shrink-0" />
           <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
             useFirst
           </span>
@@ -608,9 +613,12 @@ export default function App() {
           />
           <aside className="relative w-64 max-w-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col z-50">
             <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800">
-              <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                useFirst
-              </span>
+              <div className="flex items-center gap-2.5">
+                <BrandLogo className="w-6 h-6 shrink-0" />
+                <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
+                  useFirst
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
