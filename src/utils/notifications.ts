@@ -1,6 +1,16 @@
+import { auth } from '../firebase';
 import type { Locale } from '../i18n';
 import type { DeliveryStatus, FoodGroup, PantryItem } from '../types';
 import { getDaysRemaining } from './inventory';
+
+async function getBearerAuthHeader(): Promise<Record<string, string>> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Authentication required.');
+  }
+  const token = await currentUser.getIdToken();
+  return { Authorization: `Bearer ${token}` };
+}
 
 export type PushPermissionState = NotificationPermission | 'unsupported';
 
@@ -72,9 +82,10 @@ export async function dispatchEmailDigest(params: {
     storageLocation: item.storageLocation,
   }));
 
+  const authHeader = await getBearerAuthHeader();
   const response = await fetch('/api/notifications/email', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeader },
     body: JSON.stringify({
       recipient: params.recipient,
       subject: params.subject,
@@ -111,9 +122,10 @@ export async function dispatchWebhookAlert(params: {
     storageLocation: item.storageLocation,
   }));
 
+  const authHeader = await getBearerAuthHeader();
   const response = await fetch('/api/notifications/webhook', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeader },
     body: JSON.stringify({
       webhookUrl: params.webhookUrl,
       subject: params.subject,
@@ -137,22 +149,25 @@ export async function dispatchWebhookAlert(params: {
 export async function fetchServerHealth(): Promise<{
   ok: boolean;
   emailProvider: 'resend' | 'smtp' | 'none';
-  cronConfigured?: boolean;
-  firebaseAdminConfigured?: boolean;
 }> {
-  const response = await fetch('/api/health');
+  const headers: Record<string, string> = {};
+  if (auth.currentUser) {
+    const token = await auth.currentUser.getIdToken();
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const response = await fetch('/api/health', { headers });
   if (!response.ok) {
     return {
       ok: false,
       emailProvider: 'none',
-      cronConfigured: false,
-      firebaseAdminConfigured: false,
     };
   }
-  return (await response.json()) as {
-    ok: boolean;
-    emailProvider: 'resend' | 'smtp' | 'none';
-    cronConfigured?: boolean;
-    firebaseAdminConfigured?: boolean;
+  const data = (await response.json()) as {
+    ok?: boolean;
+    emailProvider?: 'resend' | 'smtp' | 'none';
+  };
+  return {
+    ok: Boolean(data.ok),
+    emailProvider: data.emailProvider || 'none',
   };
 }

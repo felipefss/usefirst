@@ -119,8 +119,11 @@ export function buildCsvExport(items: PantryItem[]): string {
   ];
 
   const escapeCell = (val: string | number) => {
-    const str = String(val ?? '');
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    let str = String(val ?? '');
+    if (typeof val === 'string' && /^[=+\-@\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
       return `"${str.replace(/"/g, '""')}"`;
     }
     return str;
@@ -153,19 +156,31 @@ export function buildIcsExport(items: PantryItem[]): string {
   const activeItems = items.filter((item) => item.status === 'active');
   const nowStamp = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
 
+  const escapeIcsText = (value: string): string =>
+    value
+      .replace(/\\/g, '\\\\')
+      .replace(/;/g, '\\;')
+      .replace(/,/g, '\\,')
+      .replace(/\r\n|\r|\n/g, '\\n');
+
   const events = activeItems.map((item) => {
     const dtStart = item.expirationDate.replace(/-/g, '');
-    const summary = `Rotate Stock: ${item.name} (${item.quantity} ${item.unit})`;
-    const description = `Food Group: ${item.foodGroup}\\nLocation: ${
-      item.storageLocation || 'Unassigned'
-    }\\nNotes: ${item.notes || 'None'}`;
+    const safeId = item.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const summary = escapeIcsText(
+      `Rotate Stock: ${item.name} (${item.quantity} ${item.unit})`.replace(/[\r\n]+/g, ' '),
+    );
+    const description = [
+      `Food Group: ${escapeIcsText(item.foodGroup)}`,
+      `Location: ${escapeIcsText(item.storageLocation || 'Unassigned')}`,
+      `Notes: ${escapeIcsText(item.notes || 'None')}`,
+    ].join('\\n');
 
     return [
       'BEGIN:VEVENT',
-      `UID:usefirst-${item.id}@usefirst.local`,
+      `UID:usefirst-${safeId}@usefirst.local`,
       `DTSTAMP:${nowStamp}`,
       `DTSTART;VALUE=DATE:${dtStart}`,
-      `SUMMARY:${summary.replace(/\n/g, ' ')}`,
+      `SUMMARY:${summary}`,
       `DESCRIPTION:${description}`,
       'END:VEVENT',
     ].join('\r\n');
@@ -182,9 +197,11 @@ export function buildIcsExport(items: PantryItem[]): string {
 
 export function buildEmlFile(recipient: string, subject: string, textBody: string): string {
   const dateHeader = new Date().toUTCString();
+  const safeRecipient = recipient.replace(/[\r\n]+/g, ' ').trim();
+  const safeSubject = subject.replace(/[\r\n]+/g, ' ').trim();
   return [
-    `To: ${recipient}`,
-    `Subject: ${subject}`,
+    `To: ${safeRecipient}`,
+    `Subject: ${safeSubject}`,
     `Date: ${dateHeader}`,
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset=UTF-8',

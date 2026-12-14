@@ -1,16 +1,18 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import dns from 'dns/promises';
 import express, { type Express } from 'express';
 import {
-  applicationDefault,
   cert,
   getApps,
   initializeApp,
   type App as AdminApp,
   type ServiceAccount,
 } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import fs from 'fs';
+import net from 'net';
 import nodemailer from 'nodemailer';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -278,6 +280,50 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function sanitizeSingleLine(value: unknown, fallback = '', maxLen = 160): string {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value.replace(/[\r\n]+/g, ' ').trim();
+  return (cleaned || fallback).slice(0, maxLen);
+}
+
+function sanitizeAlertItems(raw: unknown, maxCount: number): AlertItemPayload[] {
+  if (!Array.isArray(raw)) return [];
+  const sanitized: AlertItemPayload[] = [];
+  for (const entry of raw.slice(0, maxCount)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as Record<string, unknown>;
+    const name = sanitizeSingleLine(item.name, 'Supply Item', 120);
+    const foodGroup = sanitizeSingleLine(item.foodGroup, 'Ready-to-Eat Meals', 60);
+    const foodGroupLabel =
+      typeof item.foodGroupLabel === 'string'
+        ? sanitizeSingleLine(item.foodGroupLabel, '', 80)
+        : undefined;
+    const quantity =
+      typeof item.quantity === 'number' && Number.isFinite(item.quantity)
+        ? Math.max(0, Math.min(100000, item.quantity))
+        : 0;
+    const unit = sanitizeSingleLine(item.unit, 'units', 24);
+    const expirationDate = sanitizeSingleLine(item.expirationDate, '', 10);
+    const daysRemaining =
+      typeof item.daysRemaining === 'number' && Number.isFinite(item.daysRemaining)
+        ? Math.max(-36500, Math.min(36500, Math.round(item.daysRemaining)))
+        : 0;
+    const storageLocation = sanitizeSingleLine(item.storageLocation, '', 80);
+
+    sanitized.push({
+      name,
+      foodGroup,
+      ...(foodGroupLabel ? { foodGroupLabel } : {}),
+      quantity,
+      unit,
+      expirationDate,
+      daysRemaining,
+      storageLocation,
+    });
+  }
+  return sanitized;
+}
+
 function getConfiguredEmailProvider(): 'resend' | 'smtp' | 'none' {
   if (process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim().length > 0) {
     return 'resend';
@@ -378,28 +424,134 @@ function buildEmailDigest(
   return { html, text: textLines.join('\n') };
 }
 
-function isSafeWebhookUrl(rawUrl: string): boolean {
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function expandIpv6Hextets(ip: string): number[] | null {
+  const withoutZone = ip.split('%')[0].toLowerCase();
+  const halves = withoutZone.split('::');
+  if (halves.length > 2) return null;
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const segments = part.split(':');
+    const nums: number[] = [];
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      if (seg.includes('.')) {
+        if (i !== segments.length - 1) return null;
+        const v4 = seg.split('.').map(Number);
+        if (v4.length !== 4 || v4.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+          return null;
+        }
+        nums.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+        nums.push(parseInt(seg, 16));
+      }
+    }
+    return nums;
+  };
+
+  const left = parsePart(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parsePart(halves[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = rawIp.replace(/^\[|\]$/g, '');
+  const version = net.isIP(ip);
+  if (version === 4) {
+    return isPrivateIpv4(ip);
+  }
+  if (version === 6) {
+    const hextets = expandIpv6Hextets(ip);
+    if (!hextets) return true;
+    const isAllZeroPrefix =
+      hextets[0] === 0 &&
+      hextets[1] === 0 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0;
+    // Unspecified (::) and loopback (::1)
+    if (isAllZeroPrefix && hextets[5] === 0 && hextets[6] === 0 && (hextets[7] === 0 || hextets[7] === 1)) {
+      return true;
+    }
+    // IPv4-mapped IPv6 (::ffff:0:0/96) and IPv4-compatible (::/96)
+    if (isAllZeroPrefix && (hextets[5] === 0xffff || hextets[5] === 0)) {
+      const v4 = `${hextets[6] >> 8}.${hextets[6] & 0xff}.${hextets[7] >> 8}.${hextets[7] & 0xff}`;
+      return isPrivateIpv4(v4);
+    }
+    // Unique local (fc00::/7)
+    if ((hextets[0] & 0xfe00) === 0xfc00) return true;
+    // Link-local (fe80::/10)
+    if ((hextets[0] & 0xffc0) === 0xfe80) return true;
+    // Multicast (ff00::/8)
+    if ((hextets[0] & 0xff00) === 0xff00) return true;
+    // Documentation (2001:db8::/32)
+    if (hextets[0] === 0x2001 && hextets[1] === 0x0db8) return true;
+    return false;
+  }
+  return true;
+}
+
+async function validateWebhookUrl(rawUrl: string): Promise<{ ok: true; url: string } | { ok: false }> {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return false;
+      return { ok: false };
     }
-    const host = parsed.hostname.toLowerCase();
+    if (parsed.username || parsed.password) {
+      return { ok: false };
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    const bareHost = hostname.replace(/^\[|\]$/g, '');
     if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '0.0.0.0' ||
-      host === '::1' ||
-      host.startsWith('169.254.') ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      !bareHost ||
+      bareHost === 'localhost' ||
+      bareHost.endsWith('.localhost') ||
+      bareHost.endsWith('.local') ||
+      bareHost.endsWith('.internal') ||
+      bareHost.endsWith('.localdomain')
     ) {
-      return false;
+      return { ok: false };
     }
-    return true;
+
+    if (net.isIP(bareHost)) {
+      return isPrivateOrReservedIp(bareHost) ? { ok: false } : { ok: true, url: parsed.toString() };
+    }
+
+    const records = await dns.lookup(bareHost, { all: true, verbatim: true });
+    if (records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
+      return { ok: false };
+    }
+
+    return { ok: true, url: parsed.toString() };
   } catch {
-    return false;
+    return { ok: false };
   }
 }
 
@@ -578,47 +730,71 @@ function loadFirebaseConfig(): { projectId: string; firestoreDatabaseId?: string
   throw new Error('firebase-applet-config.json not found and FIREBASE_PROJECT_ID is unset.');
 }
 
+function getAdminApp(): AdminApp {
+  const existingApps = getApps();
+  if (existingApps.length > 0) {
+    return existingApps[0];
+  }
+
+  const firebaseConfig = loadFirebaseConfig();
+  const rawSa = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  if (rawSa) {
+    const parsed = JSON.parse(rawSa) as {
+      project_id?: string;
+      projectId?: string;
+      private_key?: string;
+      privateKey?: string;
+      client_email?: string;
+      clientEmail?: string;
+    };
+    const serviceAccount: ServiceAccount = {
+      projectId: parsed.project_id || parsed.projectId || firebaseConfig.projectId,
+      clientEmail: parsed.client_email || parsed.clientEmail,
+      privateKey: (parsed.private_key || parsed.privateKey || '').replace(/\\n/g, '\n'),
+    };
+    return initializeApp({
+      credential: cert(serviceAccount),
+      projectId: serviceAccount.projectId,
+    });
+  }
+
+  return initializeApp({
+    projectId: firebaseConfig.projectId,
+  });
+}
+
 function getAdminFirestore(): Firestore {
   if (cachedAdminFirestore) return cachedAdminFirestore;
 
   const firebaseConfig = loadFirebaseConfig();
+  const adminApp = getAdminApp();
+  const dbId = firebaseConfig.firestoreDatabaseId?.trim();
 
-  let adminApp: AdminApp;
-  const existingApps = getApps();
-  if (existingApps.length > 0) {
-    adminApp = existingApps[0];
-  } else {
-    const rawSa = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-    if (rawSa) {
-      const parsed = JSON.parse(rawSa) as {
-        project_id?: string;
-        projectId?: string;
-        private_key?: string;
-        privateKey?: string;
-        client_email?: string;
-        clientEmail?: string;
-      };
-      const serviceAccount: ServiceAccount = {
-        projectId: parsed.project_id || parsed.projectId || firebaseConfig.projectId,
-        clientEmail: parsed.client_email || parsed.clientEmail,
-        privateKey: (parsed.private_key || parsed.privateKey || '').replace(/\\n/g, '\n'),
-      };
-      adminApp = initializeApp({
-        credential: cert(serviceAccount),
-        projectId: serviceAccount.projectId,
-      });
-    } else {
-      adminApp = initializeApp({
-        credential: applicationDefault(),
-        projectId: firebaseConfig.projectId,
-      });
-    }
-  }
-
-  cachedAdminFirestore = firebaseConfig.firestoreDatabaseId
-    ? getFirestore(adminApp, firebaseConfig.firestoreDatabaseId)
-    : getFirestore(adminApp);
+  cachedAdminFirestore =
+    dbId && dbId !== '(default)' ? getFirestore(adminApp, dbId) : getFirestore(adminApp);
   return cachedAdminFirestore;
+}
+
+async function verifyFirebaseBearerToken(
+  req: express.Request,
+): Promise<{ ok: true; uid: string } | { ok: false; status: number; error: string }> {
+  const authHeader = req.header('authorization')?.trim() || '';
+  if (!authHeader.toLowerCase().startsWith('bearer ')) {
+    return { ok: false, status: 401, error: 'Authentication required.' };
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return { ok: false, status: 401, error: 'Authentication required.' };
+  }
+  try {
+    const decoded = await getAdminAuth(getAdminApp()).verifyIdToken(token);
+    if (!decoded.email_verified) {
+      return { ok: false, status: 403, error: 'Verified email is required.' };
+    }
+    return { ok: true, uid: decoded.uid };
+  } catch {
+    return { ok: false, status: 401, error: 'Invalid or expired authentication token.' };
+  }
 }
 
 function formatCountdown(copy: EmailLocaleCopy, daysRemaining: number): string {
@@ -629,36 +805,43 @@ function formatCountdown(copy: EmailLocaleCopy, daysRemaining: number): string {
 
 export function createApiApp(): Express {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '512kb' }));
 
-  app.get('/api/health', (_req, res) => {
-    res.json({
-      ok: true,
-      emailProvider: getConfiguredEmailProvider(),
-      cronConfigured: Boolean(process.env.CRON_SECRET?.trim()),
-      firebaseAdminConfigured: hasAdminCredentialsConfig(),
-    });
+  app.get('/api/health', async (req, res) => {
+    const authHeader = req.header('authorization')?.trim() || '';
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      const authCheck = await verifyFirebaseBearerToken(req);
+      if (authCheck.ok) {
+        res.json({
+          ok: true,
+          emailProvider: getConfiguredEmailProvider(),
+        });
+        return;
+      }
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/notifications/email', async (req, res) => {
+    const authCheck = await verifyFirebaseBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ error: authCheck.error });
+      return;
+    }
+
     const body = (req.body || {}) as EmailRequestBody;
     const locale = resolveLocale(body.locale);
     const copy = EMAIL_LOCALE_COPY[locale];
 
-    const recipient = typeof body.recipient === 'string' ? body.recipient.trim() : '';
-    const subject =
-      typeof body.subject === 'string' && body.subject.trim().length > 0
-        ? body.subject.trim().slice(0, 160)
-        : copy.defaultSubject;
-    const householdName =
-      typeof body.householdName === 'string' && body.householdName.trim().length > 0
-        ? body.householdName.trim().slice(0, 100)
-        : copy.defaultHousehold;
+    const recipient = sanitizeSingleLine(body.recipient, '', 160);
+    const subject = sanitizeSingleLine(body.subject, copy.defaultSubject, 160);
+    const householdName = sanitizeSingleLine(body.householdName, copy.defaultHousehold, 100);
     const thresholdDays =
       typeof body.thresholdDays === 'number' && Number.isFinite(body.thresholdDays)
         ? Math.max(1, Math.min(365, Math.round(body.thresholdDays)))
         : 30;
-    const items = Array.isArray(body.items) ? body.items.slice(0, 200) : [];
+    const items = sanitizeAlertItems(body.items, 200);
 
     if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
       res.status(400).json({ error: 'A valid recipient email address is required.' });
@@ -899,27 +1082,33 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/notifications/webhook', async (req, res) => {
+    const authCheck = await verifyFirebaseBearerToken(req);
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ error: authCheck.error });
+      return;
+    }
+
     const body = (req.body || {}) as WebhookRequestBody;
     const locale = resolveLocale(body.locale);
     const copy = EMAIL_LOCALE_COPY[locale];
 
-    const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
-    const subject =
-      typeof body.subject === 'string' && body.subject.trim().length > 0
-        ? body.subject.trim().slice(0, 160)
-        : copy.defaultSubject;
+    const rawWebhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
+    const subject = sanitizeSingleLine(body.subject, copy.defaultSubject, 160);
     const summary = typeof body.summary === 'string' ? body.summary.slice(0, 500) : '';
-    const items = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
+    const items = sanitizeAlertItems(body.items, 50);
 
-    if (!webhookUrl || !isSafeWebhookUrl(webhookUrl)) {
+    const urlCheck = rawWebhookUrl ? await validateWebhookUrl(rawWebhookUrl) : { ok: false as const };
+    if (!urlCheck.ok) {
       res.status(400).json({ error: 'Please provide a valid public HTTP/HTTPS webhook URL.' });
       return;
     }
 
     try {
-      const response = await fetch(webhookUrl, {
+      const response = await fetch(urlCheck.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
         body: JSON.stringify({
           text: `${subject}\n${summary}`,
           title: subject,
